@@ -1,0 +1,96 @@
+name: Deploy OpenRemote v0.1.2
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: openremote-zgoh
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment: zgoh
+    steps:
+      - name: Verify and unpack the upstream amd64 artifact
+        env:
+          TOKEN: ${{ secrets.UPSTREAM_ARTIFACT_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${TOKEN:?Set UPSTREAM_ARTIFACT_TOKEN in the zgoh environment}"
+          curl --silent --show-error --fail --location --retry 2 --max-time 180 \
+            -H "Authorization: Bearer $TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            'https://api.github.com/repos/pepedd864/open-remote-releases/actions/artifacts/15563349642/zip' \
+            --output input.zip
+          echo 'de5595de1614e48338583823774d826762f6e8745150ce850b52041d321be6c0  input.zip' | sha256sum -c -
+          unzip -p input.zip open-remote-linux-amd64.tar.gz > server.tar.gz
+          tar -xOzf server.tar.gz ./open-remote > open-remote
+          echo 'ec0ca1cb322255008e4d72f06e892df03e463a7e3d45c493337767f096749f97  open-remote' | sha256sum -c -
+      - name: Install and verify the user service on zgoh
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ vars.DEPLOY_SSH_HOST }}
+          SSH_USER: ${{ vars.DEPLOY_SSH_USER || 'xico' }}
+          SSH_PORT: ${{ vars.DEPLOY_SSH_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${SSH_KEY:?Missing DEPLOY_SSH_KEY}"
+          : "${SSH_KNOWN_HOSTS:?Missing DEPLOY_SSH_KNOWN_HOSTS}"
+          [[ "$SSH_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
+          [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$SSH_PORT >= 1 && 10#$SSH_PORT <= 65535 ))
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$work/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$work/known_hosts"
+          unset SSH_KEY SSH_KNOWN_HOSTS
+          target="$SSH_USER@$SSH_HOST"
+          ssh_cmd=(ssh -F /dev/null -p "$SSH_PORT" -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$work/known_hosts" -o ConnectTimeout=15)
+          "${ssh_cmd[@]}" -- "$target" 'test "$(uname -m)" = x86_64 && command -v curl >/dev/null && systemctl --user show-environment >/dev/null && test "$(loginctl show-user "$(id -un)" -p Linger --value)" = yes' || {
+            echo 'SSH preflight failed: check host key, x86_64, curl, the user systemd manager, and linger.' >&2
+            exit 1
+          }
+          cat > "$work/install.sh" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          service=openremote-signal.service
+          root="$HOME/.local/share/openremote"
+          units="$HOME/.config/systemd/user"
+          mkdir -p "$root/releases/v0.1.2" "$root/accounts" "$units"
+          tmp=$(mktemp -d "$root/.deploy.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/open-remote"
+          echo "ec0ca1cb322255008e4d72f06e892df03e463a7e3d45c493337767f096749f97  $tmp/open-remote" | sha256sum -c -
+          chmod 0755 "$tmp/open-remote"
+          if [[ ! -e "$units/$service" ]]; then
+            cat > "$units/$service" <<'UNIT'
+          [Unit]
+          Description=OpenRemote signal server
+          [Service]
+          ExecStart=%h/.local/share/openremote/releases/v0.1.2/open-remote signal -listen 127.0.0.1:8080 -account-dir %h/.local/share/openremote/accounts
+          Restart=on-failure
+          RestartSec=3
+          NoNewPrivileges=true
+          [Install]
+          WantedBy=default.target
+          UNIT
+          fi
+          systemctl --user daemon-reload
+          if [[ "$(systemctl --user show "$service" -p FragmentPath --value)" != "$units/$service" ]] ||
+             ! grep -Fxq 'ExecStart=%h/.local/share/openremote/releases/v0.1.2/open-remote signal -listen 127.0.0.1:8080 -account-dir %h/.local/share/openremote/accounts' "$units/$service"; then
+            echo "Existing $service differs; not restarting it." >&2
+            exit 1
+          fi
+          mv -f "$tmp/open-remote" "$root/releases/v0.1.2/open-remote"
+          systemctl --user restart "$service"
+          sleep 2
+          systemctl --user is-active --quiet "$service"
+          curl -sS -o /dev/null --max-time 4 http://127.0.0.1:8080/
+          systemctl --user enable "$service"
+          systemctl --user is-active "$service"
+          REMOTE
+          # Pass only the trusted script as a shell argument; the binary is stdin.
+          printf -v remote_cmd 'bash -c %q' "$(cat "$work/install.sh")"
+          "${ssh_cmd[@]}" -- "$target" "$remote_cmd" < open-remote
